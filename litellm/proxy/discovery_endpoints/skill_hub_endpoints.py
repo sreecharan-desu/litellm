@@ -422,16 +422,22 @@ async def upload_skill(
     file: Annotated[UploadFile, File(description="Agent Skills ZIP with SKILL.md and optional supporting files")],
     version: Annotated[str | None, Form()] = None,
     metadata: Annotated[Json[SkillHubUpload] | None, Form(description="Optional JSON registry metadata")] = None,
+    visibility: Annotated[
+        str, Form(description="public or private. Private skills are created unpublished")
+    ] = "public",
 ) -> SkillHubMutationResponse:
     """Publish a portable skill while retaining Claude marketplace compatibility."""
+    enabled: Final = _creation_enabled(visibility, caller)
     store: Final = _require_store(uploads)
     content: Final = await read_skill_zip(file)
     archive: Final = await asyncio.to_thread(build_agent_skill_archive, content)
     if archive is None:
         if metadata is not None:
-            return await _publish_legacy_upload(request, store, submissions, caller, content, metadata, version)
+            return await _publish_legacy_upload(
+                request, store, submissions, caller, content, metadata, version, enabled
+            )
         raise HTTPException(422, "Upload a valid Agent Skill with name and description in SKILL.md")
-    return await _publish(request, store, submissions, caller, archive, version, None, metadata)
+    return await _publish(request, store, submissions, caller, archive, version, None, metadata, enabled=enabled)
 
 
 async def read_skill_zip(file: UploadFile) -> bytes:
@@ -439,6 +445,14 @@ async def read_skill_zip(file: UploadFile) -> bytes:
     if len(content) > MAX_IMPORT_BYTES:
         raise HTTPException(413, "Skill ZIP must be 10 MiB or smaller")
     return content
+
+
+def _creation_enabled(visibility: str, caller: UserAPIKeyAuth) -> bool:
+    if visibility not in {"public", "private"}:
+        raise HTTPException(400, "visibility must be public or private")
+    if visibility == "private":
+        _require_admin(caller)
+    return visibility == "public"
 
 
 def _creation_version(version: str | None, metadata: SkillHubUpload | None) -> str | None:
@@ -457,12 +471,13 @@ async def _publish_legacy_upload(
     content: bytes,
     metadata: SkillHubUpload,
     version: str | None,
+    enabled: bool = True,
 ) -> SkillHubMutationResponse:
     existing: Final = await write_target(metadata.name, False, store, caller)
     if isinstance(existing, SkillMutationError):
         raise HTTPException(existing.status, existing.message)
     publication: Final = await _prepare_legacy_upload(request, content, metadata, version, caller.user_id)
-    return await _mutate(request, publication, existing, store, submissions, caller)
+    return await _mutate(request, publication, existing, store, submissions, caller, enabled)
 
 
 async def _prepare_legacy_upload(
@@ -680,6 +695,7 @@ async def _publish(
     origin: str | None,
     metadata: SkillHubUpload | None = None,
     import_source: SkillImportSource | None = None,
+    enabled: bool = True,
 ) -> SkillHubMutationResponse:
     existing: Final = await write_target(
         metadata.name if metadata else archive.declared_name or "", False, store, caller
@@ -695,7 +711,7 @@ async def _publish(
         metadata,
         import_source,
     )
-    return await _mutate(request, publication, existing, store, submissions, caller)
+    return await _mutate(request, publication, existing, store, submissions, caller, enabled)
 
 
 async def _mutate(
@@ -705,8 +721,9 @@ async def _mutate(
     store: PluginUploadStore,
     submissions: SkillSubmissionStore | None,
     caller: UserAPIKeyAuth,
+    enabled: bool = True,
 ) -> SkillHubMutationResponse:
-    result: Final = await write_skill(publication, existing, store, submissions, caller)
+    result: Final = await write_skill(replace(publication, enabled=enabled), existing, store, submissions, caller)
     if isinstance(result, SkillMutationError):
         raise HTTPException(result.status, result.message)
     if isinstance(result, SkillSubmission):

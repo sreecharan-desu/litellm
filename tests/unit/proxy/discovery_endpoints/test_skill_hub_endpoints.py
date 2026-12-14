@@ -181,12 +181,14 @@ async def _upload(
     version: str | None = "2.0.0",
     *,
     metadata: Mapping[str, object] | None = None,
+    visibility: str | None = None,
 ) -> httpx.Response:
     return await hub.client.post(
         f"{HUB}/upload",
         headers=_headers(key),
         data={
             **({"version": version} if version is not None else {}),
+            **({"visibility": visibility} if visibility is not None else {}),
             **({"metadata": json.dumps(metadata)} if metadata is not None else {}),
         },
         files={"file": ("notes.zip", content, "application/zip")},
@@ -644,6 +646,31 @@ async def test_granted_readers_cannot_manage_skills(hub: HubClient, method: str,
 async def test_rejected_uploads_do_not_write(hub: HubClient, content: bytes, key: str | None, status: int) -> None:
     assert (await _upload(hub, content, key)).status_code == status
     hub.plugins.create.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "visibility,created_enabled",
+    ((None, True), ("public", True), ("private", False)),
+)
+async def test_upload_creates_skill_with_requested_visibility(
+    pending_hub: HubClient, visibility: str | None, created_enabled: bool
+) -> None:
+    response: Final = await _upload(pending_hub, _zip(FILES), visibility=visibility)
+    assert response.status_code == 200, response.text
+    assert pending_hub.plugins.create.await_args.kwargs["data"]["enabled"] is created_enabled
+    assert response.json()["visibility"] == ("public" if created_enabled else "private")
+
+
+async def test_upload_rejects_unknown_visibility_without_writing(pending_hub: HubClient) -> None:
+    response: Final = await _upload(pending_hub, _zip(FILES), visibility="internal")
+    assert response.status_code == 400, response.text
+    pending_hub.plugins.create.assert_not_awaited()
+
+
+async def test_upload_rejects_private_visibility_from_non_admin(pending_hub: HubClient) -> None:
+    response: Final = await _upload(pending_hub, _zip(FILES), key=MEMBER_KEY, visibility="private")
+    assert response.status_code == 403, response.text
+    pending_hub.plugins.create.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
